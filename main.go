@@ -126,6 +126,34 @@ func startObjectStore(cfg *config.Config, zlog zerolog.Logger, retention dbpkg.P
 	return store
 }
 
+// startRollupArchive opens the object-store client the rollup archive writes
+// through, when APP_ROLLUP_ARCHIVE is enabled.
+//
+// Like the event store this refuses to start rather than degrading: the archive
+// exists so retention can delete history, and an archive that quietly stopped
+// working would leave that safety property believed but absent. A crash-loop
+// with a clear log is the honest failure mode.
+func startRollupArchive(cfg *config.Config, zlog zerolog.Logger) *s3store.RollupArchive {
+	if !cfg.RollupArchive {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	client, err := s3store.NewMinioStore(ctx, cfg.S3Endpoint, cfg.S3Region, cfg.S3Bucket,
+		cfg.S3AccessKeyID, cfg.S3SecretAccessKey, cfg.S3PathStyle)
+	if err != nil {
+		zlog.Fatal().Err(err).Str("bucket", cfg.S3Bucket).
+			Msg("rollup archive: cannot reach the object store; refusing to start with archiving enabled")
+	}
+
+	archive := s3store.NewRollupArchive(client, cfg.RollupArchivePrefix)
+	zlog.Info().Str("archive", archive.Describe()).
+		Msg("rollup archive: completed buckets are copied to the object store")
+	return archive
+}
+
 // primeHotSource fills the in-memory partial-hour view at startup by reading
 // the current hour back out of the object store.
 //
@@ -173,6 +201,11 @@ func main() {
 	_ = godotenv.Load()
 	cfg := config.Load()
 
+	// A rollup archive job runs instead of the server: same binary, because it
+	// needs the same bucket, credentials and database, and shipping a second
+	// entrypoint would only create a second way for them to drift.
+	job := rollupJobFromArgs()
+
 	// Configure structured logging
 	if cfg.LogLevel != "" {
 		logger.SetLevel(cfg.LogLevel)
@@ -188,6 +221,17 @@ func main() {
 	sqlDB, err := dbpkg.Connect(cfg)
 	if err != nil {
 		zlog.Fatal().Err(err).Msg("failed to connect database")
+	}
+
+	if job != nil {
+		archive := startRollupArchive(cfg, zlog)
+		if archive == nil {
+			zlog.Fatal().Msg("rollup job: APP_ROLLUP_ARCHIVE is not enabled, so there is no bucket to write to or read from")
+		}
+		if err := runRollupJob(sqlDB, archive, job, zlog); err != nil {
+			zlog.Fatal().Err(err).Msg("rollup job failed")
+		}
+		return
 	}
 
 	// How long a project's events live. The object store needs this at read
@@ -216,11 +260,23 @@ func main() {
 	// The pre-aggregated tables are pruned by the same worker but under their
 	// own windows, and they are pruned whatever the event store is: they are
 	// always in Postgres, and nothing used to prune them at all.
+	//
+	// Installing the archiver first is the whole point of the pairing: every
+	// completed bucket is copied out before it can become old enough for the
+	// retention pass below to delete it.
+	if archive := startRollupArchive(cfg, zlog); archive != nil {
+		dbpkg.SetRollupArchiver(archive)
+	}
 	rollupWindows := dbpkg.RollupWindows{
 		HourlyDays: cfg.RollupRetentionDays,
 		DailyDays:  cfg.DailyRollupRetentionDays,
 	}
 	dbpkg.StartRetentionWorker(sqlDB, objectRetention, retentionLookup, rollupWindows)
+
+	if (cfg.RollupRetentionDays > 0 || cfg.DailyRollupRetentionDays > 0) && !dbpkg.RollupArchiveEnabled() {
+		zlog.Warn().Msg("retention: rollup windows are set but APP_ROLLUP_ARCHIVE is off — " +
+			"pruned chart history will not exist anywhere else")
+	}
 
 	if cfg.RollupRetentionDays > 0 || cfg.DailyRollupRetentionDays > 0 {
 		zlog.Info().

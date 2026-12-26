@@ -41,27 +41,29 @@ func runAggregationOnce(db *gorm.DB, bucketStart time.Time) error {
 	}
 
 	// 1. Aggregate overall metrics into MetricBucket
-	if err := aggregateMetricBuckets(db, bucketStart, bucketEnd); err != nil {
+	metrics, err := aggregateMetricBuckets(db, bucketStart, bucketEnd)
+	if err != nil {
 		return err
 	}
 
 	// 2. Aggregate route-level stats into RouteBucket
-	if err := aggregateRouteBuckets(db, bucketStart, bucketEnd); err != nil {
+	routes, err := aggregateRouteBuckets(db, bucketStart, bucketEnd)
+	if err != nil {
 		return err
 	}
 
-	// 3. Extract attribute keys into AttributeKeyIndex
+	// 3. Copy the completed hour out before it can ever become prunable.
+	archiveHour(bucketStart, routes, metrics)
+
+	// 4. Extract attribute keys into AttributeKeyIndex
 	if err := aggregateAttributeKeys(db, bucketStart, bucketEnd); err != nil {
 		return err
 	}
 
-	// 4. Upsert daily buckets after the day is complete (bucket lands on a new UTC day boundary)
+	// 5. Upsert daily buckets after the day is complete (bucket lands on a new UTC day boundary)
 	if bucketStart.Hour() == 23 {
 		dayStart := bucketStart.Truncate(24 * time.Hour)
-		if err := aggregateDailyMetrics(db, dayStart); err != nil {
-			return err
-		}
-		if err := aggregateDailyRoutes(db, dayStart, false); err != nil {
+		if err := runDailyRollups(db, dayStart, false); err != nil {
 			return err
 		}
 	}
@@ -138,7 +140,7 @@ func upsertAttributeKey(db *gorm.DB, userID, project, key string) error {
 	}
 }
 
-func aggregateMetricBuckets(db *gorm.DB, bucketStart, bucketEnd time.Time) error {
+func aggregateMetricBuckets(db *gorm.DB, bucketStart, bucketEnd time.Time) ([]MetricBucket, error) {
 	var rows []metricAggRow
 	// Source relation: the TimescaleDB continuous aggregate is pre-computed per
 	// hour, so this reads a few hundred rows instead of scanning every raw
@@ -165,11 +167,12 @@ func aggregateMetricBuckets(db *gorm.DB, bucketStart, bucketEnd time.Time) error
 	}
 	err := db.Raw(query, bucketStart, bucketEnd).Scan(&rows).Error
 	if err != nil {
-		return err
+		return nil, err
 	}
 
+	out := make([]MetricBucket, 0, len(rows))
 	for _, r := range rows {
-		if err := upsertMetricBucket(db, MetricBucket{
+		row := MetricBucket{
 			UserID:        r.UserID,
 			Project:       r.Project,
 			BucketStart:   bucketStart,
@@ -178,11 +181,13 @@ func aggregateMetricBuckets(db *gorm.DB, bucketStart, bucketEnd time.Time) error
 			DurationP50Ms: int64(r.P50),
 			DurationP95Ms: int64(r.P95),
 			DurationP99Ms: int64(r.P99),
-		}); err != nil {
-			return err
 		}
+		if err := upsertMetricBucket(db, row); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
 	}
-	return nil
+	return out, nil
 }
 
 type routeAggRow struct {
@@ -194,7 +199,7 @@ type routeAggRow struct {
 	AvgDuration float64
 }
 
-func aggregateRouteBuckets(db *gorm.DB, bucketStart, bucketEnd time.Time) error {
+func aggregateRouteBuckets(db *gorm.DB, bucketStart, bucketEnd time.Time) ([]RouteBucket, error) {
 	var statusRows []routeAggRow
 	query := `
 		SELECT user_id, project, route, status, COUNT(*) as count, AVG(duration_ms) as avg_duration
@@ -211,15 +216,19 @@ func aggregateRouteBuckets(db *gorm.DB, bucketStart, bucketEnd time.Time) error 
 	}
 	err := db.Raw(query, bucketStart, bucketEnd).Scan(&statusRows).Error
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	for key, a := range mergeRouteStatusRows(statusRows) {
-		if err := upsertRouteBucket(db, key.bucket(a, bucketStart)); err != nil {
-			return err
+	merged := mergeRouteStatusRows(statusRows)
+	out := make([]RouteBucket, 0, len(merged))
+	for key, a := range merged {
+		row := key.bucket(a, bucketStart)
+		if err := upsertRouteBucket(db, row); err != nil {
+			return nil, err
 		}
+		out = append(out, row)
 	}
-	return nil
+	return out, nil
 }
 
 type routeBucketKey struct {
@@ -388,10 +397,11 @@ func runAggregationFromScanner(db *gorm.DB, bucketStart time.Time, scanner Event
 		return fmt.Errorf("aggregation: scan %s: %w", bucketStart.Format(time.RFC3339), err)
 	}
 
+	metricRows := make([]MetricBucket, 0, len(metrics))
 	for metricKey, m := range metrics {
 		userID, project := splitMetricKey(metricKey, m)
 		p50, p95, p99 := percentilesOf(m.Durations)
-		if err := upsertMetricBucket(db, MetricBucket{
+		row := MetricBucket{
 			UserID:        userID,
 			Project:       project,
 			BucketStart:   bucketStart,
@@ -400,16 +410,24 @@ func runAggregationFromScanner(db *gorm.DB, bucketStart time.Time, scanner Event
 			DurationP50Ms: p50,
 			DurationP95Ms: p95,
 			DurationP99Ms: p99,
-		}); err != nil {
+		}
+		if err := upsertMetricBucket(db, row); err != nil {
 			return err
 		}
+		metricRows = append(metricRows, row)
 	}
 
+	routeRows := make([]RouteBucket, 0, len(routes))
 	for rkey, a := range routes {
-		if err := upsertRouteBucket(db, routeKeys[rkey].bucket(a, bucketStart)); err != nil {
+		row := routeKeys[rkey].bucket(a, bucketStart)
+		if err := upsertRouteBucket(db, row); err != nil {
 			return err
 		}
+		routeRows = append(routeRows, row)
 	}
+
+	// Copy the completed hour out before it can ever become prunable.
+	archiveHour(bucketStart, routeRows, metricRows)
 
 	for k := range attrs {
 		if err := upsertAttributeKey(db, k[0], k[1], k[2]); err != nil {
@@ -419,10 +437,7 @@ func runAggregationFromScanner(db *gorm.DB, bucketStart time.Time, scanner Event
 
 	if bucketStart.Hour() == 23 {
 		dayStart := bucketStart.Truncate(24 * time.Hour)
-		if err := aggregateDailyMetrics(db, dayStart); err != nil {
-			return err
-		}
-		if err := aggregateDailyRoutes(db, dayStart, true); err != nil {
+		if err := runDailyRollups(db, dayStart, true); err != nil {
 			return err
 		}
 	}
@@ -530,7 +545,7 @@ func StartAggregationWorker(db *gorm.DB, scanner EventScanner, startupHours int)
 
 // aggregateDailyMetrics rolls up all MetricBucket rows for a given UTC day
 // into a single DailyMetricBucket row, using an upsert pattern.
-func aggregateDailyMetrics(db *gorm.DB, dayStart time.Time) error {
+func aggregateDailyMetrics(db *gorm.DB, dayStart time.Time) ([]DailyMetricBucket, error) {
 	dayEnd := dayStart.Add(24 * time.Hour)
 
 	type dailyRow struct {
@@ -559,9 +574,10 @@ func aggregateDailyMetrics(db *gorm.DB, dayStart time.Time) error {
 		WHERE bucket_start >= ? AND bucket_start < ?
 		GROUP BY user_id, project
 	`, dayStart, dayEnd).Scan(&rows).Error; err != nil {
-		return err
+		return nil, err
 	}
 
+	out := make([]DailyMetricBucket, 0, len(rows))
 	for _, r := range rows {
 		var avgP50, avgP95, avgP99 int64
 		if r.Count > 0 {
@@ -595,10 +611,11 @@ func aggregateDailyMetrics(db *gorm.DB, dayStart time.Time) error {
 			}).Error
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
+		out = append(out, row)
 	}
-	return nil
+	return out, nil
 }
 
 // aggregateDailyRoutes rolls up all RouteBucket rows for a given UTC day
@@ -610,7 +627,7 @@ func aggregateDailyMetrics(db *gorm.DB, dayStart time.Time) error {
 // store there is nothing to scan, so the hourly route buckets — which are in
 // Postgres either way — are merged instead. The merged answer is the same
 // histogram, summed over the day's 24 buckets.
-func aggregateDailyRoutes(db *gorm.DB, dayStart time.Time, statusFromBuckets bool) error {
+func aggregateDailyRoutes(db *gorm.DB, dayStart time.Time, statusFromBuckets bool) ([]DailyRouteBucket, error) {
 	dayEnd := dayStart.Add(24 * time.Hour)
 
 	type dailyRow struct {
@@ -636,7 +653,7 @@ func aggregateDailyRoutes(db *gorm.DB, dayStart time.Time, statusFromBuckets boo
 		WHERE bucket_start >= ? AND bucket_start < ?
 		GROUP BY user_id, project, route
 	`, dayStart, dayEnd).Scan(&rows).Error; err != nil {
-		return err
+		return nil, err
 	}
 
 	// One query for the whole day's status histogram, keyed by route, rather
@@ -646,10 +663,11 @@ func aggregateDailyRoutes(db *gorm.DB, dayStart time.Time, statusFromBuckets boo
 		var err error
 		statusByRoute, err = statusCountsFromRouteBuckets(db, dayStart, dayEnd)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
+	out := make([]DailyRouteBucket, 0, len(rows))
 	for _, r := range rows {
 		avgDur := 0.0
 		if r.Count > 0 {
@@ -690,7 +708,7 @@ func aggregateDailyRoutes(db *gorm.DB, dayStart time.Time, statusFromBuckets boo
 					Scan(&daySCs).Error
 			}
 			if statusErr != nil {
-				return statusErr
+				return nil, statusErr
 			}
 			for _, sc := range daySCs {
 				statusJSON[fmt.Sprint(sc.Status)] = sc.Count
@@ -722,10 +740,11 @@ func aggregateDailyRoutes(db *gorm.DB, dayStart time.Time, statusFromBuckets boo
 			}).Error
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
+		out = append(out, row)
 	}
-	return nil
+	return out, nil
 }
 
 // statusCountsFromRouteBuckets merges the hourly status histograms of a day
@@ -840,11 +859,8 @@ func backfillDailyBuckets(db *gorm.DB, statusFromBuckets bool) {
 			db.Model(&MetricBucket{}).Where("bucket_start >= ? AND bucket_start < ?",
 				dayStart, dayStart.Add(24*time.Hour)).Distinct("bucket_start").Count(&hourCount)
 			if hourCount > 0 {
-				if err := aggregateDailyMetrics(db, dayStart); err != nil {
-					log.Printf("backfill daily metrics for %s: %v", dayStart.Format("2006-01-02"), err)
-				}
-				if err := aggregateDailyRoutes(db, dayStart, statusFromBuckets); err != nil {
-					log.Printf("backfill daily routes for %s: %v", dayStart.Format("2006-01-02"), err)
+				if err := runDailyRollups(db, dayStart, statusFromBuckets); err != nil {
+					log.Printf("backfill daily for %s: %v", dayStart.Format("2006-01-02"), err)
 				}
 				count++
 			}

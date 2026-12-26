@@ -96,6 +96,22 @@ type Config struct {
 	// kept indefinitely.
 	DailyRollupRetentionDays int
 
+	// RollupArchive copies every completed rollup bucket to the object store
+	// as well as to Postgres, so the retention windows above can be set on a
+	// production instance without deleting history nobody can get back.
+	//
+	// It uses the APP_S3_* bucket and credentials, and it is independent of
+	// APP_EVENT_STORE: a deployment that keeps raw events in Postgres can still
+	// archive its rollups, and a deployment that has moved the raw stream to
+	// the object store needs this to bound the tables that stayed behind.
+	// Default: false.
+	RollupArchive bool
+
+	// RollupArchivePrefix is the key prefix. Hourly buckets live under it and
+	// daily ones under "<prefix>-daily", so one listing can never mix the two
+	// granularities. Default: "rollups".
+	RollupArchivePrefix string
+
 	// TimescaleContinuousAggregates materialises hourly rollups inside the
 	// database (percentile_cont is supported in caggs on TimescaleDB 2.30),
 	// so the aggregation worker reads pre-computed rows instead of scanning
@@ -350,6 +366,31 @@ func Load() *Config {
 		log.Printf("event store: APP_EVENT_STORE=s3 but the bucket, endpoint or credentials are missing; " +
 			"falling back to postgres so ingested events are not lost")
 		cfg.EventStore = EventStorePostgres
+	}
+
+	// Rollup archiving. It needs the same bucket and credentials the event
+	// store uses, but not the event store itself: the rollup tables stay in
+	// Postgres whichever store holds the raw stream, and they are the tables
+	// that have to be bounded.
+	cfg.RollupArchivePrefix = strings.Trim(strings.TrimSpace(getenv("APP_ROLLUP_ARCHIVE_PREFIX", "rollups")), "/")
+	if cfg.RollupArchivePrefix == "" {
+		cfg.RollupArchivePrefix = "rollups"
+	}
+	if v := os.Getenv("APP_ROLLUP_ARCHIVE"); v != "" {
+		cfg.RollupArchive = v == "true" || v == "1" || v == "yes"
+	}
+	if cfg.RollupArchive && !cfg.S3Configured() {
+		// Refused rather than half-enabled: an archive that silently stops
+		// working is exactly the thing that makes retention look safe while
+		// it deletes the only copy.
+		log.Printf("rollup archive: APP_ROLLUP_ARCHIVE is set but the bucket, endpoint or " +
+			"credentials are missing; rollups will NOT be archived")
+		cfg.RollupArchive = false
+	}
+	if cfg.RollupArchive && cfg.RollupRetentionDays == 0 && cfg.DailyRollupRetentionDays == 0 {
+		log.Printf("rollup archive: enabled, but both rollup retention windows are 0 — nothing " +
+			"will ever be pruned, so the archive is a copy rather than a way to free the disk " +
+			"(set APP_ROLLUP_RETENTION_DAYS / APP_DAILY_ROLLUP_RETENTION_DAYS)")
 	}
 
 	cfg.SessionSecret = strings.TrimSpace(os.Getenv("APP_SESSION_SECRET"))

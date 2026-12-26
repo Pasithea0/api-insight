@@ -97,3 +97,50 @@ func TestS3CompleteConfigIsAccepted(t *testing.T) {
 		t.Errorf("EventStore = %q, want %q", cfg.EventStore, EventStoreS3)
 	}
 }
+
+// The rollup archive is the thing that makes setting a retention window safe, so
+// it is refused rather than half-enabled: a configuration that looks like it is
+// archiving while writing nothing is worse than one that refuses to start.
+func TestRollupArchiveRequiresCredentials(t *testing.T) {
+	t.Setenv("APP_ROLLUP_ARCHIVE", "true")
+
+	cfg := Load()
+	if cfg.RollupArchive {
+		t.Error("RollupArchive should be refused without a bucket and credentials")
+	}
+
+	t.Setenv("APP_S3_ENDPOINT", "s3.us-east-005.backblazeb2.com")
+	t.Setenv("APP_S3_BUCKET", "apiinsight")
+	t.Setenv("APP_S3_ACCESS_KEY_ID", "key-id")
+	t.Setenv("APP_S3_SECRET_ACCESS_KEY", "secret")
+
+	cfg = Load()
+	if !cfg.RollupArchive {
+		t.Fatal("RollupArchive should be enabled once the bucket is configured")
+	}
+	if cfg.RollupArchivePrefix != "rollups" {
+		t.Errorf("RollupArchivePrefix = %q, want the default rollups", cfg.RollupArchivePrefix)
+	}
+}
+
+// Archiving with both windows at 0 is a copy, not a way to free the disk, and
+// saying so is the difference between a configured deployment and a believed one.
+func TestRollupArchiveIsIndependentOfTheEventStore(t *testing.T) {
+	t.Setenv("APP_S3_ENDPOINT", "s3.us-east-005.backblazeb2.com")
+	t.Setenv("APP_S3_BUCKET", "apiinsight")
+	t.Setenv("APP_S3_ACCESS_KEY_ID", "key-id")
+	t.Setenv("APP_S3_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("APP_ROLLUP_ARCHIVE", "1")
+	t.Setenv("APP_ROLLUP_ARCHIVE_PREFIX", "/chart-history/")
+
+	cfg := Load()
+	if cfg.EventStore != EventStorePostgres {
+		t.Fatalf("EventStore = %q, want postgres (archiving is independent)", cfg.EventStore)
+	}
+	if !cfg.RollupArchive {
+		t.Fatal("RollupArchive should be usable with raw events still in Postgres")
+	}
+	if cfg.RollupArchivePrefix != "chart-history" {
+		t.Errorf("RollupArchivePrefix = %q, want the slashes trimmed", cfg.RollupArchivePrefix)
+	}
+}

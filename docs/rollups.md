@@ -39,14 +39,14 @@ Measured on the production instance:
 
 | Table | Rows | Size |
 |---|---|---|
-| `route_buckets` | 357,964,256 | 127 GB |
-| `daily_route_buckets` | 171,073,184 | 58 GB |
-| `metric_buckets` | 908 | 272 kB |
-| `daily_metric_buckets` | 62 | 80 kB |
+| `route_buckets` | 402,614,688 | 139 GB |
+| `daily_route_buckets` | 206,113,296 | 63 GB |
+| `metric_buckets` | 850 | 256 kB |
+| `daily_metric_buckets` | 56 | 80 kB |
 
 The route-level tables are the whole database; the error-rate and latency
 history — the data with real long-range value — is a few hundred kilobytes.
-The route tables grow at **~6 GB/day** (2.1 TB/year) and were pruned by nothing,
+The route tables grow at **~7 GB/day** (2.5 TB/year) and were pruned by nothing,
 because `APP_RETENTION_DAYS` governs raw events and that is all it ever
 governed.
 
@@ -67,6 +67,73 @@ across a hypertable's chunks) and runs whatever the event store is.
 Deleting does not return space to the operating system — it marks pages
 reusable, so the relation stops growing, but the file stays allocated.
 Reclaiming it needs a `TRUNCATE` or a `VACUUM FULL`.
+
+## Archiving them to Backblaze B2 (so retention is not data loss)
+
+A retention window deletes chart history, and the history is the product. The
+archive is what makes the window safe: every completed bucket is copied to the
+object store as well as to Postgres, before it can ever become old enough to
+prune.
+
+| Variable | Meaning |
+|---|---|
+| `APP_ROLLUP_ARCHIVE` | `true` copies every completed rollup bucket out. Default `false` |
+| `APP_ROLLUP_ARCHIVE_PREFIX` | Key prefix. Default `rollups`; daily objects live under `<prefix>-daily` |
+
+It reuses the `APP_S3_*` bucket and credentials and is **independent of
+`APP_EVENT_STORE`** — a deployment that keeps raw events in Postgres can still
+archive its rollups, and a deployment that has moved the raw stream to the
+object store is exactly the one that needs this, because those rollups stayed
+behind. It also refuses to half-start: with `APP_ROLLUP_ARCHIVE=true` and no
+bucket or credentials the setting is discarded and logged, and if the bucket is
+unreachable the process exits rather than running with archiving silently off.
+
+Layout — an hour is one object per table, a day is chunked because it is an
+order of magnitude larger:
+
+```
+rollups/dt=2026-12-26/hour=19/route-buckets.ndjson.gz
+rollups/dt=2026-12-26/hour=19/metric-buckets.ndjson.gz
+rollups-daily/dt=2026-12-26/route-buckets-part-00000.ndjson.gz
+rollups-daily/dt=2026-12-26/metric-buckets-part-00000.ndjson.gz
+```
+
+Objects are gzipped NDJSON with short field names, for the same reason the event
+objects are: bytes and object count are what the operator pays for. Rows are
+sorted before encoding, so re-archiving a bucket produces byte-identical bytes
+and an overwrite is idempotent — which is what makes the backfill resumable.
+
+### The two one-off jobs
+
+Both run from the same binary, instead of the server:
+
+```bash
+# copy everything already in Postgres out, before setting a window
+apiinsight -rollup=backfill -from=2026-11-28 -to=2026-12-27
+
+# read a range back into Postgres (drill, or a range the window no longer covers)
+apiinsight -rollup=restore  -from=2026-12-01 -to=2026-12-02
+```
+
+`-from`/`-to` are required and the range is half-open; a bare date means a day
+(UTC), `YYYY-MM-DDTHH` means a single hour. `-hourly=false` or `-daily=false`
+narrows the job to one granularity. Restore is an upsert on the same unique key
+the aggregation worker writes, so restoring over live rows replaces them rather
+than duplicating them.
+
+Postgres stays the **queryable** store. Reading archived history back into the
+dashboard on demand would turn every chart request into a bucket listing, so the
+archive is a record and a restore is a deliberate command, not a read path.
+
+Order of operations for an instance that is already full, which is the case this
+was written for:
+
+1. `APP_ROLLUP_ARCHIVE=true` (and the bucket), redeploy.
+2. `-rollup=backfill` over the whole retained range. Nothing is deleted.
+3. Set `APP_ROLLUP_RETENTION_DAYS` / `APP_DAILY_ROLLUP_RETENTION_DAYS`.
+4. Only then reclaim: the prune marks pages reusable, `VACUUM FULL` (or
+   `pg_repack`) returns them to the filesystem — and it needs the free space to
+   exist first, so do the disk reclaim before it, not after.
 
 ## Reclaiming the disk
 
