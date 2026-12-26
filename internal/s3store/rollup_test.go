@@ -241,3 +241,44 @@ func TestPartIndexNeverGuesses(t *testing.T) {
 		}
 	}
 }
+
+// The retention pass asks this before deleting anything, so a false negative
+// destroys history and a false positive keeps an expired bucket. Both
+// directions are asserted against the real key layout.
+func TestRollupHasBucket(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	archive := NewRollupArchive(store, "rollups")
+
+	if got, err := archive.HasHour(ctx, testHour()); err != nil || got {
+		t.Fatalf("empty archive reported hour present: %v, %v", got, err)
+	}
+	if err := archive.PutHour(ctx, testHour(), testRoutes(), nil); err != nil {
+		t.Fatalf("PutHour: %v", err)
+	}
+	if got, err := archive.HasHour(ctx, testHour()); err != nil || !got {
+		t.Fatalf("archived hour reported missing: %v, %v", got, err)
+	}
+	// A neighbouring hour must not answer for it: the prefix includes the hour.
+	if got, _ := archive.HasHour(ctx, testHour().Add(time.Hour)); got {
+		t.Fatal("the next hour reported present")
+	}
+	// Hourly and daily prefixes must not answer for each other.
+	if got, _ := archive.HasDay(ctx, testHour()); got {
+		t.Fatal("daily lookup answered from the hourly prefix")
+	}
+
+	day := testHour().Truncate(24 * time.Hour)
+	if err := archive.PutDay(ctx, day, []dbpkg.DailyRouteBucket{{
+		UserID: "user-1", Project: "svc", Route: "/r", BucketDate: day, TotalCount: 1,
+	}}, nil); err != nil {
+		t.Fatalf("PutDay: %v", err)
+	}
+	if got, err := archive.HasDay(ctx, day); err != nil || !got {
+		t.Fatalf("archived day reported missing: %v, %v", got, err)
+	}
+	// Hourly must not answer from the daily prefix either.
+	if got, _ := archive.HasHour(ctx, day); got {
+		t.Fatal("hourly lookup answered from the daily prefix")
+	}
+}

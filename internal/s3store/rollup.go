@@ -90,6 +90,42 @@ func NewRollupArchive(store ObjectStore, prefix string) *RollupArchive {
 	}
 }
 
+// HasHour reports whether an hour bucket has been archived. It stops at the
+// first key: the question is existence, not contents, and every list operation
+// is billed.
+func (a *RollupArchive) HasHour(ctx context.Context, bucketStart time.Time) (bool, error) {
+	if a == nil || a.store == nil {
+		return false, ErrNoStore
+	}
+	return a.hasObjects(ctx, a.HourPrefix(bucketStart))
+}
+
+// HasDay reports whether a day bucket has been archived.
+func (a *RollupArchive) HasDay(ctx context.Context, dayStart time.Time) (bool, error) {
+	if a == nil || a.store == nil {
+		return false, ErrNoStore
+	}
+	return a.hasObjects(ctx, a.DayPrefix(dayStart))
+}
+
+// errStopListing unwinds a List call once the answer is known.
+var errStopListing = errors.New("s3store: done listing")
+
+func (a *RollupArchive) hasObjects(ctx context.Context, prefix string) (bool, error) {
+	found := false
+	err := a.store.List(ctx, prefix, func(string) error {
+		found = true
+		return errStopListing
+	})
+	if errors.Is(err, errStopListing) {
+		err = nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return found, nil
+}
+
 // Prefix reports the hourly key prefix, for startup logging.
 func (a *RollupArchive) Prefix() string { return a.prefix }
 

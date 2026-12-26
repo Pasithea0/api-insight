@@ -41,6 +41,23 @@ func SetRollupArchiver(a RollupArchiver) { rollupArchiver = a }
 // RollupArchiveEnabled reports whether completed buckets are being copied out.
 func RollupArchiveEnabled() bool { return rollupArchiver != nil }
 
+// RollupArchiveChecker is implemented by an archiver that can answer whether a
+// bucket has already been copied out. The retention pass uses it to refuse to
+// delete a bucket it cannot find in the archive.
+//
+// It is a separate interface rather than two more methods on RollupArchiver so
+// that an archiver which cannot answer keeps the previous pruning behaviour
+// instead of failing every check and pruning nothing.
+type RollupArchiveChecker interface {
+	// HasHour reports whether the hourly bucket starting at bucketStart has
+	// been archived.
+	HasHour(ctx context.Context, bucketStart time.Time) (bool, error)
+
+	// HasDay reports whether the daily bucket starting at dayStart has been
+	// archived.
+	HasDay(ctx context.Context, dayStart time.Time) (bool, error)
+}
+
 // archiveHour copies one hourly bucket out. It is deliberately best-effort:
 // a failure must not fail the aggregation pass, because the rows are already in
 // Postgres and the charts must keep working. The failure is logged loudly and

@@ -64,6 +64,21 @@ window + daily history kept forever* is the useful pairing. The worker prunes
 in batches of 50,000 rows keyed on `id` (never `ctid`, which is not unique
 across a hypertable's chunks) and runs whatever the event store is.
 
+Pruning is **archive-gated**: a bucket is deleted only when the object store
+confirms it is there (`HasHour` / `HasDay` on the archive prefix). An expired
+bucket that has not been copied out yet — a backfill still walking the range, a
+bucket outage, an hour that failed to archive — is kept and logged:
+
+```
+rollup retention: route_buckets: kept 412 expired bucket(s) that are not archived yet
+```
+
+An unanswered question keeps the rows. The cost of holding an expired bucket one
+more day is disk; the cost of guessing wrong is the history. With no archive
+configured the pass behaves exactly as it did before, so an existing deployment
+that never set `APP_ROLLUP_ARCHIVE` prunes as before rather than silently
+stopping.
+
 Deleting does not return space to the operating system — it marks pages
 reusable, so the relation stops growing, but the file stays allocated.
 Reclaiming it needs a `TRUNCATE` or a `VACUUM FULL`.

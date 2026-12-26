@@ -1,6 +1,11 @@
 package db
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
 
 // TestRollupPlanAppliesTheRightWindowToTheRightTable guards the mapping from a
 // configuration knob to the tables it governs. Getting it wrong is silent
@@ -78,5 +83,99 @@ func TestRollupPlanCoversEveryRollupTable(t *testing.T) {
 		} else if got != col {
 			t.Errorf("%s pruned on %q, want %q", table, got, col)
 		}
+	}
+}
+
+// checkerArchiver implements RollupArchiver and RollupArchiveChecker with a
+// fixed answer, so the prune decision can be tested without a bucket.
+type checkerArchiver struct {
+	hourly map[int64]bool
+	daily  map[int64]bool
+	err    error
+}
+
+func (c *checkerArchiver) PutHour(context.Context, time.Time, []RouteBucket, []MetricBucket) error {
+	return nil
+}
+
+func (c *checkerArchiver) PutDay(context.Context, time.Time, []DailyRouteBucket, []DailyMetricBucket) error {
+	return nil
+}
+
+func (c *checkerArchiver) HasHour(_ context.Context, t time.Time) (bool, error) {
+	if c.err != nil {
+		return false, c.err
+	}
+	ok, present := c.hourly[t.UTC().Unix()]
+	return present && ok, nil
+}
+
+func (c *checkerArchiver) HasDay(_ context.Context, t time.Time) (bool, error) {
+	if c.err != nil {
+		return false, c.err
+	}
+	ok, present := c.daily[t.UTC().Unix()]
+	return present && ok, nil
+}
+
+// plainArchiver implements the archiver but cannot answer "is this archived?",
+// which is what every archiver built before the check existed looks like.
+type plainArchiver struct{}
+
+func (plainArchiver) PutHour(context.Context, time.Time, []RouteBucket, []MetricBucket) error {
+	return nil
+}
+
+func (plainArchiver) PutDay(context.Context, time.Time, []DailyRouteBucket, []DailyMetricBucket) error {
+	return nil
+}
+
+// The prune must delete a bucket only when the archive confirms it is there.
+// Getting this backwards deletes chart history that exists nowhere else.
+func TestBucketIsArchived(t *testing.T) {
+	hour := time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)
+	hourly := rollupPrune{table: "route_buckets", ageCol: "bucket_start", days: 2, hourly: true}
+	daily := rollupPrune{table: "daily_route_buckets", ageCol: "bucket_date", days: 2, hourly: false}
+
+	defer SetRollupArchiver(nil)
+
+	// No archiver at all: the pre-archive behaviour, which prunes.
+	SetRollupArchiver(nil)
+	if ok, err := bucketIsArchived(hourly, hour); err != nil || !ok {
+		t.Fatalf("without an archive: ok=%v err=%v, want true", ok, err)
+	}
+
+	// An archiver that cannot answer must not stop pruning.
+	SetRollupArchiver(plainArchiver{})
+	if ok, err := bucketIsArchived(hourly, hour); err != nil || !ok {
+		t.Fatalf("with a plain archiver: ok=%v err=%v, want true", ok, err)
+	}
+
+	// Archived -> deletable.
+	SetRollupArchiver(&checkerArchiver{hourly: map[int64]bool{hour.Unix(): true}})
+	if ok, err := bucketIsArchived(hourly, hour); err != nil || !ok {
+		t.Fatalf("archived hour: ok=%v err=%v, want true", ok, err)
+	}
+
+	// Not archived -> kept. This is the case that protects a backfill in
+	// progress from being deleted underneath itself.
+	SetRollupArchiver(&checkerArchiver{hourly: map[int64]bool{}})
+	if ok, err := bucketIsArchived(hourly, hour); err != nil || ok {
+		t.Fatalf("unarchived hour: ok=%v err=%v, want false", ok, err)
+	}
+
+	// The daily table must consult the daily bucket, not the hourly one.
+	SetRollupArchiver(&checkerArchiver{
+		hourly: map[int64]bool{hour.Unix(): true},
+		daily:  map[int64]bool{},
+	})
+	if ok, err := bucketIsArchived(daily, hour); err != nil || ok {
+		t.Fatalf("daily table consulted the hourly archive: ok=%v err=%v, want false", ok, err)
+	}
+
+	// An unanswered question is an error, and the caller keeps the rows.
+	SetRollupArchiver(&checkerArchiver{err: errors.New("bucket unreachable")})
+	if _, err := bucketIsArchived(hourly, hour); err == nil {
+		t.Fatal("a failing archive check returned no error")
 	}
 }
